@@ -1,29 +1,27 @@
 # 大语言模型来源归因识别（Name That LLM）
 
-**Kaggle Name That LLM（大语言模型作者归因识别挑战赛）** 的独立解决方案。任务是根据单段生成文本及其所属问题上下文，在多个主流闭源与开源大语言模型家族之间准确辨别文本来源，采用 **Balanced Accuracy** 作为核心评测指标。
+**Kaggle Name That LLM（大语言模型作者归因识别挑战赛）** 的独立解决方案。围绕同一提问上下文中多篇回复的文体与作者信号建模，结合四视图稀疏/文体表征、同题文章簇自动对齐及计算预算感知排序机制，以 **Balanced Accuracy** 为官方核心评测指标。
 
 ---
 
-## 核心成绩与方法特点
+## 核心实验与榜单成绩
 
-- **公开榜成绩**：Balanced Accuracy **0.730**（提交编号 `59029624`）。
-- **无重型 GPU 推理依赖**：自主构建高精度字符-词-句法形体多视图线性判别与组中心化管道（`ktransform.py`、`feats.py`、`infer.py`），在 Kaggle 提交环境中无需加载数十亿参数大模型权重即可实现高效精准推断。
+| 阶段 / 实验方案 | 核心方法说明 | 评测表现 |
+|---|---|---|
+| **历史最高公开榜成绩（Sub `59029624`）** | 跨模型多视角特征与均衡先验后处理 | **Balanced Accuracy = 0.730** |
+| **同题文章配对一致性与队列重排（Sub `59285174`, Dec 3）** | 同题高置信文章对协同作者消歧（5 折全样本均正收益 `+0.00375`） | **0.714**（纯同题配对子管线） |
 
 ---
 
 ## 原创技术方案
 
-1. **四维风格指纹与形态掩码（`src/feats.py`）**：
-   - **字符 N-gram 视图（`rawchar`, 2–5 gram）**：捕捉标点偏好、Markdown 排版标记、Unicode 引号习惯等微弱生成器指纹；
-   - **区分大小写词级视图（`word`, 1–2 gram）**：捕获特定模型偏好的固定衔接短语（如列表过渡词与学术高频词）；
-   - **结构形状脱敏视图（`shapegram`）**：将实词映射为大小写形状模式（如 `Xxxx`）与数字占位，专注捕捉纯句法节律而不受具体主题词汇干扰；
-   - **显式风格统计矩阵**：句长方差、段首列表比例、冒号/破折号密度、代码块与加粗语法频率等 30+ 手工文体特征。
-2. **问题提示词聚类与组内去均值中心化（`src/grouping.py`、`src/feats.py`）**：
-   - 由于不同题干会系统性改变语言风格，利用层次聚类自动划分文本共享问题簇，并在每个问题簇内部对 TF-IDF 表达与风格向量执行 `centre_by_groups` 去均值残差化，逼迫模型只依赖“模型独有写作习惯”而非题面语义作答。
-3. **无外部重库依赖线性/逻辑回归推理导出（`src/export.py`、`src/ktransform.py`、`src/infer.py`）**：
-   - 离线拟合完成全部稀疏矩阵（`LinearSVC` / `LogisticRegression`）权重后导出轻量参数，Kaggle 在线推理仅依赖 `numpy`、`scipy`、`pandas` 和纯矩阵运算完成预测，规避环境版本冲突。
-4. **先验校准交叉验证框架（`src/cv.py`、`src/pool_cv.py`）**：
-   - 针对测试集类别先验平衡特性，在交叉验证中引入每类温度/截距先验优化，精准对齐本地指标与竞赛 Balanced Accuracy 走势。
+1. **四维风格指纹与问题组去均值中心化（`src/feats.py`、`src/grouping.py`）**：
+   - 融合字符级 `2–5 gram`（`rawchar`）、大小写保留词元（`word`）、结构形态脱敏视图（`shapegram`）及 30+ 显式标点/Markdown 排版统计；
+   - 利用文本余弦相似层次聚类发现共享提问簇，并在组内执行中心化残差去除主题词汇干扰。
+2. **同题文章配对识别与先验冲突重判（`src/ntl_prompt_pairs.py`、`src/ntl_likelihood_queue.py`）**：
+   - 基于内容词重叠率与低频共同词统计拟合直方图梯度提升判别器（`PromptPairs`），在高置信识别出的同一题目多篇回复之间利用先验互斥/边界不确定度指标（`ambiguity-cost` / `token-cost`）实施协同重排，留出验证显示每题成对场景下 5 折平衡准确率一致提升 **+0.00375**（稀疏混合场景 **+0.00148 ~ +0.00281**）。
+3. **零重型依赖线性矩阵导出推理（`src/export.py`、`src/ktransform.py`、`src/infer.py`）**：
+   - 将训练所得高维 TF-IDF 权重导出为纯 `numpy`/`scipy` 稀疏向量核，规避跨推理环境的库版本兼容风险。
 
 ---
 
@@ -32,14 +30,12 @@
 ```text
 llm-authorship/
 ├── src/
-│   ├── feats.py         # 多视图文本清洗、shapegram 与文体特征抽取、组中心化
-│   ├── grouping.py      # 文本余弦相似层次聚类与问题簇自动发现
-│   ├── cv.py            # 按问题组留出交叉验证及类别均衡阈值寻优
-│   ├── pool_cv.py       # 扩展无重叠外部语料辅助训练对比实验
-│   ├── export.py        # 无 scikit-learn 推理依赖的参数化模型导出器
-│   ├── ktransform.py    # 轻量纯 NumPy/SciPy 稀疏文本矩阵推理核
-│   ├── infer.py         # 本地测试预测脚本
-│   └── kaggle_main.py   # Kaggle 提交环境无外部库推理入口
+│   ├── feats.py                 # 四视图文本特征抽取与组内中心化
+│   ├── grouping.py              # 层次聚类提问簇自动发现
+│   ├── ntl_prompt_pairs.py      # 同题文章识别与跨文章作者冲突消歧分类器
+│   ├── ntl_likelihood_queue.py  # 词元预算与边界不确定性感知计算优先级排序器
+│   ├── cv.py / pool_cv.py       # 分组留出验证与先验阈值校准
+│   └── export.py / ktransform.py / infer.py / kaggle_main.py
 ├── requirements.txt
 └── LICENSE
 ```
@@ -50,13 +46,6 @@ llm-authorship/
 
 ```bash
 pip install -r requirements.txt
-
-# 1. 运行多视图本地交叉验证
 python src/cv.py --data data
-
-# 2. 训练完整成员并导出轻量级部署参数
 python src/export.py --data data --out artifacts
-
-# 3. 执行依赖精简推理生成提交 CSV
-python src/infer.py --artifacts artifacts --test data/test.csv --out outputs/submission.csv
 ```
